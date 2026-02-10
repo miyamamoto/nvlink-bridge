@@ -28,7 +28,7 @@ Copyright (c) 2026 Mitsuo Yamamoto
 License: MIT
 """
 
-__version__ = "1.0.0"
+__version__ = "1.1.0"
 
 import json
 import socket
@@ -399,6 +399,18 @@ class LinkBridge:
             return json.dumps({"status": "error", "error": str(e)})
 
 
+def pump_messages():
+    """Pump Windows messages to allow COM background operations (e.g., downloads)."""
+    if pythoncom is not None:
+        pythoncom.PumpWaitingMessages()
+    elif win32com is not None:
+        try:
+            import pythoncom as _pc
+            _pc.PumpWaitingMessages()
+        except ImportError:
+            pass
+
+
 def run_tcp(port):
     bridge = LinkBridge()
     server = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
@@ -410,27 +422,48 @@ def run_tcp(port):
     ready_msg = json.dumps({"status": "ready", "version": __version__, "backend": COM_BACKEND})
 
     while True:
+        # Pump messages while waiting for connections
+        server.settimeout(0.5)
         try:
             client, addr = server.accept()
+        except socket.timeout:
+            pump_messages()
+            continue
         except Exception:
             break
+        server.settimeout(None)
 
         debug_log(f"Client: {addr}")
+        client.settimeout(0.2)  # Non-blocking for message pump
         rfile = client.makefile("r", encoding="utf-8")
         wfile = client.makefile("w", encoding="utf-8")
 
         wfile.write(ready_msg + "\n")
         wfile.flush()
 
+        buf = ""
         try:
-            for line in rfile:
-                line = line.strip()
-                if not line:
-                    continue
-                resp = bridge.process_command(line)
-                wfile.write(resp + "\n")
-                wfile.flush()
-                if '"quit"' in line:
+            while True:
+                # Pump Windows messages regularly for COM background ops
+                pump_messages()
+                try:
+                    chunk = client.recv(4096).decode("utf-8")
+                    if not chunk:
+                        break  # Client disconnected
+                    buf += chunk
+                    while "\n" in buf:
+                        line, buf = buf.split("\n", 1)
+                        line = line.strip()
+                        if not line:
+                            continue
+                        resp = bridge.process_command(line)
+                        wfile.write(resp + "\n")
+                        wfile.flush()
+                        if '"quit"' in line:
+                            raise StopIteration
+                except socket.timeout:
+                    continue  # No data yet, pump messages and retry
+                except StopIteration:
                     break
         except Exception as e:
             debug_log(f"Client error: {e}")
